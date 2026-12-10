@@ -123,11 +123,23 @@ def generate_instance(cfg: ThesisConfig, seed: int | None = None) -> dict[str, A
     bss_total_slots = tiers_arr[tier_idx]
     bss_capex = (cfg.scale.bss_amortized_capex_daily * (1.0 + 0.45 * tier_idx)).astype(np.float32)
 
-    # Split BSS rack capacity across 4 incompatible battery classes
+    # Split BSS rack capacity across 4 incompatible battery classes while preserving exact tier total
     class_shares = np.array(CLASS_DEMAND_SHARES, dtype=np.float64)
-    bss_slot_capacity = np.maximum(
-        1, np.round(bss_total_slots[:, None] * class_shares[None, :])
-    ).astype(np.int32)
+    raw_slots = bss_total_slots[:, None] * class_shares[None, :]
+    bss_slot_capacity = np.maximum(1, np.floor(raw_slots).astype(np.int32))
+    for j in range(n_bss):
+        diff = int(bss_total_slots[j] - bss_slot_capacity[j].sum())
+        if diff > 0:
+            remainders = raw_slots[j] - np.floor(raw_slots[j])
+            for c_idx in np.argsort(-remainders)[:diff]:
+                bss_slot_capacity[j, int(c_idx)] += 1
+        elif diff < 0:
+            for c_idx in np.argsort(raw_slots[j] - bss_slot_capacity[j]):
+                if diff == 0:
+                    break
+                if bss_slot_capacity[j, int(c_idx)] > 1:
+                    bss_slot_capacity[j, int(c_idx)] -= 1
+                    diff += 1
     bss_init_full = np.maximum(1, np.floor(0.65 * bss_slot_capacity)).astype(np.int32)
     bss_init_empty = (bss_slot_capacity - bss_init_full).astype(np.int32)
 

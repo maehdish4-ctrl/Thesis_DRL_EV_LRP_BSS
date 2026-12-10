@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import numpy as np
 import torch
@@ -49,6 +49,9 @@ SENSITIVITY_GRID: dict[str, tuple[float, ...]] = {
     "gamma_travel": (0.0, 1.25, 2.5, 3.75),
 }
 
+_T = TypeVar("_T")
+
+
 def compute_relative_cost_reduction(baseline_cost: float, proposed_cost: float) -> float:
     """Compute Relative Cost Reduction (%) = (C_baseline - C_proposed) / C_baseline * 100."""
     base = float(baseline_cost)
@@ -66,10 +69,10 @@ def _resolve_device(device: torch.device | str | None) -> torch.device:
     return torch.device(device)
 
 
-def log_gpu_memory_and_latency[T](
-    fn: Callable[[], T],
+def log_gpu_memory_and_latency(
+    fn: Callable[[], _T],
     device: torch.device | str | None = None,
-) -> tuple[T, dict[str, float]]:
+) -> tuple[_T, dict[str, float]]:
     """Execute `fn()` while measuring wall-clock latency (sec) and peak CUDA VRAM (MB)."""
     dev = _resolve_device(device)
     use_cuda = dev.type == "cuda" and torch.cuda.is_available()
@@ -150,11 +153,20 @@ def evaluate_policy(
     epsilon_override: float | None = None,
     gamma_demand_override: float | None = None,
     gamma_travel_override: float | None = None,
+    disallowed_seeds: set[int] | None = None,
     device: torch.device | str | None = None,
 ) -> dict[str, Any]:
     """Evaluate a policy over `n_test` out-of-sample seeds and log VRAM/latency telemetry."""
     if n_test < 1:
         raise ValueError(f"n_test must be >= 1, got {n_test}.")
+    eval_seeds = [seed_start + idx for idx in range(n_test)]
+    if disallowed_seeds:
+        overlap = sorted(set(eval_seeds) & set(disallowed_seeds))
+        if overlap:
+            raise ValueError(
+                f"Evaluation seeds overlap training seeds: {overlap}. "
+                "Use strictly disjoint out-of-sample seeds (e.g., seed_start >= 1000)."
+            )
 
     cfg, env_kwargs = make_ablation_config(variant=variant, preset=preset, seed=seed_start)
     if alpha_override is not None:
@@ -194,6 +206,7 @@ def evaluate_policy(
             return evaluate_episode(env, policy, seed=s, deterministic=deterministic)
 
         kpis, telemetry = log_gpu_memory_and_latency(_run_one, device=eval_device)
+        policy_inf_sec = float(kpis.get("policy_inference_sec", telemetry["inference_sec"]))
         episodes.append(
             {
                 "variant": variant,
@@ -201,7 +214,9 @@ def evaluate_policy(
                 "seed": ep_seed,
                 "use_worst_case_gamma": bool(use_worst_case_gamma),
                 **kpis,
-                **telemetry,
+                "inference_sec": policy_inf_sec,
+                "episode_wall_sec": float(telemetry["inference_sec"]),
+                "gpu_mem_mb": float(telemetry["gpu_mem_mb"]),
             }
         )
 
@@ -216,7 +231,9 @@ def evaluate_policy(
         [float(ep["constraint_violations"]) for ep in episodes],
         dtype=np.float64,
     )
+    completed_flags = np.asarray([float(ep.get("completed", 1.0)) for ep in episodes], dtype=np.float64)
     latencies = np.asarray([float(ep["inference_sec"]) for ep in episodes], dtype=np.float64)
+    wall_secs = np.asarray([float(ep["episode_wall_sec"]) for ep in episodes], dtype=np.float64)
     mems = np.asarray([float(ep["gpu_mem_mb"]) for ep in episodes], dtype=np.float64)
 
     summary: dict[str, Any] = {
@@ -234,7 +251,10 @@ def evaluate_policy(
         "max_sigma_t": float(np.max(max_sigmas)),
         "total_soc_violations": int(np.sum(soc_viols)),
         "total_constraint_violations": int(np.sum(const_viols)),
+        "completion_rate": float(np.mean(completed_flags)),
+        "incomplete_episodes": int(np.sum(1.0 - completed_flags)),
         "inference_sec": float(np.mean(latencies)),
+        "episode_wall_sec": float(np.mean(wall_secs)),
         "gpu_mem_mb": float(np.max(mems)),
     }
     return {"summary": summary, "episodes": episodes}
@@ -415,6 +435,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> dict[str, Any]:
     """Execute end-to-end training, OOD evaluation, statistical tests, and artifact saving."""
     args = build_arg_parser().parse_args(argv)
+    train_seeds_used = {
+        args.seed + it * args.episodes_per_iter + ep
+        for it in range(args.n_iterations)
+        for ep in range(args.episodes_per_iter)
+    }
+    eval_seeds = {args.seed_start + idx for idx in range(args.n_test)}
+    overlap = sorted(train_seeds_used & eval_seeds)
+    if overlap:
+        raise ValueError(
+            f"Evaluation seeds overlap training seeds: {overlap}. "
+            "Pass a disjoint --seed-start (e.g., >= 1000)."
+        )
+
     all_summaries: dict[str, Any] = {}
     all_episodes: list[dict[str, Any]] = []
     model_costs: dict[str, list[float]] = {}
@@ -438,6 +471,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             n_test=args.n_test,
             seed_start=args.seed_start,
             use_worst_case_gamma=args.worst_case_gamma,
+            disallowed_seeds=train_seeds_used,
             device=args.device,
         )
         all_summaries[variant] = {

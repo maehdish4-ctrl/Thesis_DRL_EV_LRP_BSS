@@ -164,8 +164,21 @@ def test_cpu_dry_run_training_ood_eval_artifacts_and_stats(tmp_path: Path) -> No
 
     summary = eval_prop_a["summary"]
     assert summary["inference_sec"] >= 0.0
+    assert summary["episode_wall_sec"] >= summary["inference_sec"]
+    assert summary["completion_rate"] == pytest.approx(1.0)
     assert summary["gpu_mem_mb"] == 0.0
     assert math.isfinite(summary["mean_cum_cost"])
+
+    with pytest.raises(ValueError, match="overlap training seeds"):
+        evaluate_policy(
+            prop_policy,
+            variant="proposed",
+            preset="toy",
+            n_test=2,
+            seed_start=42,
+            disallowed_seeds={42, 43},
+            device="cpu",
+        )
 
     stats_out = run_statistical_tests(
         proposed_costs=[float(ep["cum_cost"]) for ep in eval_prop_a["episodes"]],

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import replace
 from typing import Any
 
@@ -229,7 +230,7 @@ class PureLagrangianPPOAgent(MaskablePPOAgent):
 
         active_van = int(obs["active_van"])
         cur_node = int(obs["van_node"][active_van])
-        origin_ccs = int(inst["van_origin_ccs"][active_van])
+        origin_ccs = int(obs.get("van_origin_ccs", inst["van_origin_ccs"])[active_van])
         mask[n_ccs:] = True
         mask[origin_ccs] = True
         if np.sum(mask) > 1:
@@ -279,6 +280,7 @@ def make_ablation_config(
     env_kwargs: dict[str, Any] = {
         "use_worst_case_gamma": False,
         "env_energy_bound_alpha": None,
+        "deterministic_demand": False,
     }
 
     if variant == "ablation_1_no_self_swap":
@@ -287,11 +289,12 @@ def make_ablation_config(
         cfg.battery = replace(cfg.battery, beta_backup_margin=0.0)
         cfg.uncertainty = replace(
             cfg.uncertainty,
-            epsilon_stockout=0.4999,
             gamma_budget_demand=0.0,
             gamma_budget_travel=0.0,
+            use_chance_safety_stock=False,
         )
         env_kwargs["use_worst_case_gamma"] = False
+        env_kwargs["deterministic_demand"] = True
     elif variant == "ablation_4_alpha_100":
         cfg.control = replace(cfg.control, alpha_energy_safety=1.00)
         env_kwargs["env_energy_bound_alpha"] = 1.20
@@ -346,10 +349,14 @@ def evaluate_episode(
     max_sigma_t = 0.0
     soc_violations = 0.0
     constraint_violations = 0.0
+    policy_inference_sec = 0.0
+    completed = 1.0
     steps = 0
 
     while not done:
+        t_inf0 = time.perf_counter()
         action, _, _, _ = policy.select_action(obs, env.inst, deterministic=deterministic)
+        policy_inference_sec += max(0.0, time.perf_counter() - t_inf0)
         true_valid = np.asarray(obs["valid_mask"], dtype=bool)
         executed = int(action)
         if not bool(true_valid[executed]):
@@ -370,6 +377,13 @@ def evaluate_episode(
         except AssertionError as exc:
             if "Energy survival violated" in str(exc):
                 soc_violations += 1.0
+                completed = 0.0
+                # Charge remaining unserved macro-clock costs + stranding penalty so an
+                # aborted Ablation 4 trial never appears artificially cheaper than a full run.
+                horizon_min = env.cfg.control.horizon_hours * 60.0
+                rem_cost, rem_stockouts = env.advance_remaining_horizon(horizon_min)
+                cum_cost += rem_cost + 500.0
+                stockouts += float(rem_stockouts)
                 break
             raise
 
@@ -391,5 +405,7 @@ def evaluate_episode(
         "max_sigma_t": max_sigma_t,
         "soc_violations": soc_violations,
         "constraint_violations": constraint_violations,
+        "policy_inference_sec": policy_inference_sec,
+        "completed": completed,
         "steps": float(steps),
     }

@@ -189,6 +189,7 @@ class MaskablePPOAgent:
         ep_returns: list[float] = []
         ep_costs: list[float] = []
         max_sigmas: list[float] = []
+        soc_violations = 0
 
         for ep in range(n_episodes):
             obs = env.reset(seed=seed_start + ep)
@@ -198,7 +199,20 @@ class MaskablePPOAgent:
             info: dict[str, Any] = {"cum_cost": 0.0, "sigma_t": 0.0}
             while not done:
                 action, log_p, val, obs_t = self.select_action(obs, env.inst, deterministic=False)
-                next_obs, reward, done, info = env.step(action)
+                try:
+                    next_obs, reward, done, info = env.step(action)
+                except AssertionError as exc:
+                    if "Energy survival violated" not in str(exc):
+                        raise
+                    soc_violations += 1
+                    penalty = 500.0
+                    reward = -penalty
+                    done = True
+                    info = {
+                        "cum_cost": float(info.get("cum_cost", 0.0)) + penalty,
+                        "sigma_t": float(info.get("sigma_t", 0.0)),
+                    }
+                    next_obs = obs
                 scaled_r = float(reward) * reward_scale
                 self.buffer.add(obs_t, action, log_p, val, scaled_r, done)
                 ep_ret += reward
@@ -213,6 +227,7 @@ class MaskablePPOAgent:
             "mean_cost": float(np.mean(ep_costs)),
             "max_sigma_t": float(np.max(max_sigmas)),
             "num_steps": float(len(self.buffer)),
+            "soc_violations": float(soc_violations),
         }
 
     def _compute_gae(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -330,19 +345,26 @@ class MaskablePPOAgent:
         """Save policy, optimizer, and scaler states to the checkpoint directory."""
         os.makedirs(self.checkpoint_dir, exist_ok=True)
         path = os.path.join(self.checkpoint_dir, filename)
+        tmp_path = f"{path}.tmp.{os.getpid()}"
         payload = {
             "policy_state_dict": self.policy.state_dict(),
             "optimizer_state_dict": self.optimizer.state_dict(),
             "scaler_state_dict": self.scaler.state_dict() if self.scaler is not None else None,
             "extra": extra or {},
         }
-        torch.save(payload, path)
+        try:
+            torch.save(payload, tmp_path)
+            os.replace(tmp_path, path)
+        except BaseException:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            raise
         return path
 
     def load_checkpoint(self, filename: str = "ppo_latest.pt") -> dict[str, Any]:
-        """Load policy, optimizer, and scaler states from the checkpoint directory."""
+        """Load policy, optimizer, and scaler states safely using weights_only=True."""
         path = os.path.join(self.checkpoint_dir, filename)
-        payload = torch.load(path, map_location=self.device, weights_only=False)
+        payload = torch.load(path, map_location=self.device, weights_only=True)
         self.policy.load_state_dict(payload["policy_state_dict"])
         self.optimizer.load_state_dict(payload["optimizer_state_dict"])
         if self.scaler is not None and payload.get("scaler_state_dict") is not None:

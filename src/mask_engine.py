@@ -22,7 +22,11 @@ from typing import Any
 import numpy as np
 
 from .config import ThesisConfig
-from .uncertainty_physics import analytical_ccs_safety_stock, compute_arc_energy_kwh
+from .uncertainty_physics import (
+    analytical_ccs_safety_stock,
+    compute_arc_energy_kwh,
+    compute_rush_factor,
+)
 
 
 def apply_logit_mask(
@@ -142,11 +146,16 @@ def compute_action_mask(
     if stage_i == 1:
         ready_f = pool_4state[:, :, 0]  # [N_ccs, 4]
         macro_step = min(int(state["macro_step"]), cfg.horizon_macro_steps - 1)
-        mu_cls = inst["demand_mean"][:, :, macro_step].sum(axis=0) / max(n_ccs, 1)
-        sig_cls = np.sqrt((inst["demand_std"][:, :, macro_step] ** 2).sum(axis=0)) / max(n_ccs, 1)
-        safety_req = analytical_ccs_safety_stock(
-            mu_cls, sig_cls, cfg.uncertainty.epsilon_stockout, cfg.battery.beta_backup_margin
-        )
+        if cfg.uncertainty.use_chance_safety_stock:
+            mu_cls = inst["demand_mean"][:, :, macro_step].sum(axis=0) / max(n_ccs, 1)
+            sig_cls = np.sqrt((inst["demand_std"][:, :, macro_step] ** 2).sum(axis=0)) / max(
+                n_ccs, 1
+            )
+            safety_req = analytical_ccs_safety_stock(
+                mu_cls, sig_cls, cfg.uncertainty.epsilon_stockout, cfg.battery.beta_backup_margin
+            )
+        else:
+            safety_req = np.zeros(4, dtype=np.float32)
         ccs_sufficient = ready_f.sum(axis=-1) >= float(safety_req.sum())
         if not np.any(ccs_sufficient):
             ccs_sufficient = ready_f.sum(axis=-1) > 0
@@ -168,7 +177,8 @@ def compute_action_mask(
 
     bss_full = state["bss_full"]                 # [N_bss, 4] int32
     bss_cap = inst["bss_slot_capacity"]          # [N_bss, 4] int32
-    bss_visited = state["bss_visited_subtour"]   # [N_bss] bool
+    raw_visited = state["bss_visited_subtour"]
+    bss_visited = raw_visited[k] if raw_visited.ndim == 2 else raw_visited  # [N_bss] bool
 
     # Rule 2 (M_D, Eq. 3-17): Origin CCS lock — block all CCSs except origin_ccs
     valid_mask[:n_ccs] = False
@@ -182,13 +192,17 @@ def compute_action_mask(
     bss_indices = np.arange(n_ccs, n_total, dtype=np.int32)
     horizon_min = cfg.control.horizon_hours * 60.0
 
-    # Rule 1 (M_N, Eq. 3-16): Unvisited/unsatisfied BSS and time-window feasibility
+    # Rule 1 (M_N, Eq. 3-16): Unvisited/unsatisfied BSS and conservative time-window feasibility
     bss_deficit = np.maximum(bss_cap - bss_full, 0)  # [N_bss, 4]
     has_deficit = (bss_deficit.sum(axis=-1) > 0) & (~bss_visited)
-    nom_travel_to_bss = (inst["dist_matrix"][cur_node, bss_indices] / cfg.physics.base_speed_kmh) * 60.0
-    nom_travel_back = (inst["dist_matrix"][bss_indices, origin_ccs] / cfg.physics.base_speed_kmh) * 60.0
+    macro_step = min(int(state["macro_step"]), cfg.horizon_macro_steps - 1)
+    rush_factor = compute_rush_factor(macro_step, cfg)
+    wc_time_mult = rush_factor * (1.45 + cfg.uncertainty.travel_dev_ratio)
+    eff_speed_kmh = max(cfg.physics.base_speed_kmh / wc_time_mult, 5.0)
+    wc_travel_to_bss = (inst["dist_matrix"][cur_node, bss_indices] / eff_speed_kmh) * 60.0
+    wc_travel_back = (inst["dist_matrix"][bss_indices, origin_ccs] / eff_speed_kmh) * 60.0
     within_tw = (
-        van_clock + nom_travel_to_bss + cfg.physics.swap_service_time_min + nom_travel_back
+        van_clock + wc_travel_to_bss + cfg.physics.swap_service_time_min + wc_travel_back
     ) <= horizon_min
     m_n_ok = has_deficit & within_tw
 

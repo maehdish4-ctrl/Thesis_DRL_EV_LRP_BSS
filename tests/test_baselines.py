@@ -95,10 +95,11 @@ def test_ablation_configuration_switches_and_flags() -> None:
     # Ablation 3: Deterministic demand / no R_safe safety buffer
     cfg3, env_kw3 = make_ablation_config("ablation_3_no_ugamma", preset="toy", seed=42)
     assert cfg3.battery.beta_backup_margin == 0.0
-    assert cfg3.uncertainty.epsilon_stockout == pytest.approx(0.4999)
+    assert cfg3.uncertainty.use_chance_safety_stock is False
     assert cfg3.uncertainty.gamma_budget_demand == 0.0
     assert cfg3.uncertainty.gamma_budget_travel == 0.0
     assert env_kw3["use_worst_case_gamma"] is False
+    assert env_kw3["deterministic_demand"] is True
 
     # Ablation 4: Nominal mask alpha=1.00 vs true env energy bound alpha=1.20
     env4, _, cfg4 = build_variant("ablation_4_alpha_100", preset="toy", seed=42, device="cpu")

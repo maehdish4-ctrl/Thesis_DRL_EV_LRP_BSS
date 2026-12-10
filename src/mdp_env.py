@@ -40,10 +40,12 @@ class EVBatterySwapSMDPEnv:
         cfg: ThesisConfig,
         use_worst_case_gamma: bool = False,
         env_energy_bound_alpha: float | None = None,
+        deterministic_demand: bool = False,
     ):
         self.cfg = cfg
         self.use_worst_case_gamma = use_worst_case_gamma
         self.env_energy_bound_alpha = env_energy_bound_alpha
+        self.deterministic_demand = deterministic_demand
         self.pid = PIDLagrangianController(cfg)
         self.rng = np.random.default_rng(cfg.seed)
         self.inst: dict[str, Any] = {}
@@ -80,13 +82,16 @@ class EVBatterySwapSMDPEnv:
 
         self.state = {
             "stage_I": 1,  # Start in siting/hub-selection phase
+            "van_stage_I": np.ones(n_vans, dtype=np.int32),
             "active_van": 0,
             "macro_step": 0,
             "pool_4state": pool_4state,
             "ccs_opened": np.zeros(n_ccs, dtype=bool),
             "bss_full": bss_init_full,
             "bss_empty": bss_init_empty,
-            "bss_visited_subtour": np.zeros(n_bss, dtype=bool),
+            "bss_visited_subtour": np.zeros((n_vans, n_bss), dtype=bool),
+            "demand_carryover": np.zeros((n_bss, 4), dtype=np.float64),
+            "remaining_travel_gamma": float(self.cfg.uncertainty.gamma_budget_travel),
             "van_origin_ccs": self.inst["van_origin_ccs"].copy(),
             "van_node": self.inst["van_origin_ccs"].copy(),
             "van_soc": np.ones(n_vans, dtype=np.float32),
@@ -114,6 +119,7 @@ class EVBatterySwapSMDPEnv:
             "pool_4state": self.state["pool_4state"].copy(),
             "bss_full": self.state["bss_full"].copy(),
             "bss_empty": self.state["bss_empty"].copy(),
+            "van_origin_ccs": self.state["van_origin_ccs"].copy(),
             "van_node": self.state["van_node"].copy(),
             "van_soc": self.state["van_soc"].copy(),
             "van_full": self.state["van_full"].copy(),
@@ -172,14 +178,20 @@ class EVBatterySwapSMDPEnv:
             buy_p = float(self.inst["tou_buy_price"][t_idx])
             sell_p = float(self.inst["tou_sell_price"][t_idx])
 
-            # 1. Realize multi-class BSS swapping demand under Bertsimas-Sim U_Gamma
+            # 1. Realize multi-class BSS swapping demand (worst-case U_Gamma, deterministic, or Poisson)
             nom_d = self.inst["demand_mean"][:, :, t_idx]
             if self.use_worst_case_gamma:
                 delta_d = self.cfg.uncertainty.demand_dev_ratio * nom_d
                 eff_d = apply_budgeted_uncertainty(
                     nom_d, delta_d, self.cfg.uncertainty.gamma_budget_demand
                 )
-                realized = np.round(eff_d).astype(np.int32)
+                acc = self.state["demand_carryover"] + eff_d
+                realized = np.floor(acc).astype(np.int32)
+                self.state["demand_carryover"] = acc - realized
+            elif self.deterministic_demand:
+                acc = self.state["demand_carryover"] + np.maximum(nom_d, 0.0)
+                realized = np.floor(acc).astype(np.int32)
+                self.state["demand_carryover"] = acc - realized
             else:
                 realized = self.rng.poisson(np.maximum(nom_d, 0.0)).astype(np.int32)
 
@@ -193,20 +205,23 @@ class EVBatterySwapSMDPEnv:
 
             # 2. TOU-aware CCS charging (W -> C) & B2G discharging (F -> D) respecting safety stock
             pool = self.state["pool_4state"]
-            mu_cls = self.inst["demand_mean"][:, :, t_idx].sum(axis=0) / max(n_ccs, 1)
-            sig_cls = np.sqrt((self.inst["demand_std"][:, :, t_idx] ** 2).sum(axis=0)) / max(
-                n_ccs, 1
-            )
-            safety_stock = np.ceil(
-                analytical_ccs_safety_stock(
-                    mu_cls,
-                    sig_cls,
-                    self.cfg.uncertainty.epsilon_stockout,
-                    self.cfg.battery.beta_backup_margin,
+            if self.cfg.uncertainty.use_chance_safety_stock:
+                mu_cls = self.inst["demand_mean"][:, :, t_idx].sum(axis=0) / max(n_ccs, 1)
+                sig_cls = np.sqrt((self.inst["demand_std"][:, :, t_idx] ** 2).sum(axis=0)) / max(
+                    n_ccs, 1
                 )
-            ).astype(np.int32)
+                safety_stock = np.ceil(
+                    analytical_ccs_safety_stock(
+                        mu_cls,
+                        sig_cls,
+                        self.cfg.uncertainty.epsilon_stockout,
+                        self.cfg.battery.beta_backup_margin,
+                    )
+                ).astype(np.int32)
+            else:
+                safety_stock = np.zeros(4, dtype=np.int32)
 
-            if buy_p <= 0.14:
+            if buy_p <= 0.14 + 1e-6:
                 req_w_to_c = np.minimum(pool[:, :, 1], 4)
             else:
                 req_w_to_c = np.minimum(pool[:, :, 1], 1)
@@ -236,6 +251,10 @@ class EVBatterySwapSMDPEnv:
 
         self.state["total_stockouts"] += stockouts
         return macro_cost, stockouts
+
+    def advance_remaining_horizon(self, horizon_min: float) -> tuple[float, int]:
+        """Advance remaining macro-clock steps to horizon_min (e.g. after an aborted episode)."""
+        return self._advance_macro_clock(horizon_min)
 
     def _dock_van_at_origin(self, k: int) -> None:
         """Unload van k's empty & unused full packs back into its origin CCS (exact conservation)."""
@@ -281,7 +300,7 @@ class EVBatterySwapSMDPEnv:
             self.state["van_node"][k] = ccs_id
             self.state["van_soc"][k] = 1.0
             self.state["van_steps_since_ccs"][k] = 0
-            self.state["bss_visited_subtour"][:] = False
+            self.state["bss_visited_subtour"][k, :] = False
 
             bss_def = np.maximum(
                 self.inst["bss_slot_capacity"] - self.state["bss_full"], 0
@@ -305,6 +324,7 @@ class EVBatterySwapSMDPEnv:
                 self.state["pool_4state"][ccs_id, c_best, 0] -= take
                 self.state["van_full"][k, c_best] += take
 
+            self.state["van_stage_I"][k] = 0
             self.state["stage_I"] = 0
 
         # ------------------------------------------------------------------
@@ -320,6 +340,12 @@ class EVBatterySwapSMDPEnv:
 
             dist_ij = np.array([self.inst["dist_matrix"][cur_node, action]], dtype=np.float32)
             grade_ij = np.array([self.inst["grade_matrix"][cur_node, action]], dtype=np.float32)
+            eff_travel_gamma = 0.0
+            if self.use_worst_case_gamma and float(dist_ij[0]) > 1e-6:
+                eff_travel_gamma = min(1.0, float(self.state["remaining_travel_gamma"]))
+                self.state["remaining_travel_gamma"] = max(
+                    0.0, float(self.state["remaining_travel_gamma"]) - eff_travel_gamma
+                )
             t_arr, e_arr = sample_correlated_travel_and_energy(
                 dist_ij,
                 grade_ij,
@@ -328,6 +354,7 @@ class EVBatterySwapSMDPEnv:
                 cfg=self.cfg,
                 rng=self.rng,
                 apply_worst_case_gamma=self.use_worst_case_gamma,
+                travel_gamma_override=eff_travel_gamma if self.use_worst_case_gamma else None,
             )
             t_min = float(t_arr[0])
             e_nom = float(
@@ -354,6 +381,11 @@ class EVBatterySwapSMDPEnv:
 
             if action >= n_ccs:
                 j = int(action - n_ccs)
+                # Advance travel clock & intervening macro demand BEFORE crediting delivery
+                self.state["van_clock_min"][k] += t_min
+                travel_macro_cost, _ = self._advance_macro_clock(float(self.state["van_clock_min"][k]))
+                step_cost += travel_macro_cost
+
                 bss_def = np.maximum(
                     self.inst["bss_slot_capacity"][j] - self.state["bss_full"][j], 0
                 )
@@ -377,12 +409,14 @@ class EVBatterySwapSMDPEnv:
                     self.state["van_soc"][k] = 1.0
                     self.state["total_self_swaps"] += 1
 
-                self.state["bss_visited_subtour"][j] = True
+                self.state["bss_visited_subtour"][k, j] = True
                 self.state["van_node"][k] = action
                 self.state["van_steps_since_ccs"][k] += 1
                 svc_t = self.cfg.physics.swap_service_time_min
-                self.state["van_clock_min"][k] += t_min + svc_t
+                self.state["van_clock_min"][k] += svc_t
                 self.state["van_active_time_min"][k] += t_min + svc_t
+                svc_macro_cost, _ = self._advance_macro_clock(float(self.state["van_clock_min"][k]))
+                step_cost += svc_macro_cost
             else:
                 if action != origin_ccs:
                     raise AssertionError(
@@ -391,16 +425,19 @@ class EVBatterySwapSMDPEnv:
                 self._dock_van_at_origin(k)
                 self.state["van_clock_min"][k] += max(t_min, self.cfg.control.macro_step_minutes)
                 self.state["van_active_time_min"][k] += t_min
+                dock_macro_cost, _ = self._advance_macro_clock(float(self.state["van_clock_min"][k]))
+                step_cost += dock_macro_cost
+                self.state["van_stage_I"][k] = 1
                 if self.state["van_clock_min"][k] >= horizon_min - self.cfg.control.macro_step_minutes:
                     self.state["van_finished"][k] = True
-                unfinished = np.where(~self.state["van_finished"])[0]
-                if unfinished.size > 0:
-                    next_k = int(unfinished[np.argmin(self.state["van_clock_min"][unfinished])])
-                    self.state["active_van"] = next_k
-                    self.state["stage_I"] = 1
 
-        macro_cost, _ = self._advance_macro_clock(float(self.state["van_clock_min"].max()))
-        step_cost += macro_cost
+            # Event-driven scheduling: always select the earliest-clock unfinished van so active
+            # van and shared macro-clock inventory advance on the same monotonic timeline.
+            unfinished = np.where(~self.state["van_finished"])[0]
+            if unfinished.size > 0:
+                next_k = int(unfinished[np.argmin(self.state["van_clock_min"][unfinished])])
+                self.state["active_van"] = next_k
+                self.state["stage_I"] = int(self.state["van_stage_I"][next_k])
 
         # Spec 9A: Multi-van workload std-dev sigma(t) & PID-Lagrangian penalty (Eq. 3-15b)
         norm_work = self.state["van_active_time_min"] / max(horizon_min, 1.0)
@@ -415,9 +452,21 @@ class EVBatterySwapSMDPEnv:
             or self.micro_step_count >= self.max_micro_steps
         ):
             for vk in range(self.inst["n_vans"]):
-                if self.state["van_full"][vk].sum() > 0 or self.state["van_empty"][vk].sum() > 0:
+                orig_vk = int(self.state["van_origin_ccs"][vk])
+                cur_vk = int(self.state["van_node"][vk])
+                has_packs = (
+                    self.state["van_full"][vk].sum() > 0 or self.state["van_empty"][vk].sum() > 0
+                )
+                if cur_vk != orig_vk:
+                    ret_km = float(self.inst["dist_matrix"][cur_vk, orig_vk])
+                    ret_min = (ret_km / max(self.cfg.physics.base_speed_kmh, 5.0)) * 60.0
+                    step_cost += 1.13 * ret_km
+                    self.state["van_clock_min"][vk] += ret_min
+                    self.state["van_active_time_min"][vk] += ret_min
+                if has_packs or cur_vk != orig_vk:
                     self._dock_van_at_origin(vk)
-            self._advance_macro_clock(horizon_min)
+            final_macro_cost, _ = self._advance_macro_clock(horizon_min)
+            step_cost += final_macro_cost
             self.done = True
 
         self._verify_mass_conservation()

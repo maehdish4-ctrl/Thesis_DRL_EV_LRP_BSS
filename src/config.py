@@ -57,6 +57,7 @@ class UncertaintySpec:
     demand_dev_ratio: float = 0.25       # Max fractional demand deviation delta_max / nominal
     travel_dev_ratio: float = 0.30       # Max fractional rush-hour travel-time deviation
     rho_traffic_energy: float = 0.75     # Correlation between traffic congestion and energy shock
+    use_chance_safety_stock: bool = True  # Toggle analytical R_safe safety buffer (False in Ablation 3)
 
 
 @dataclass(frozen=True)

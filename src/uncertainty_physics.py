@@ -136,6 +136,16 @@ def compute_arc_energy_kwh(
     return np.maximum(e_tractive_kwh + e_aux_kwh, 0.0).astype(np.float32)
 
 
+def compute_rush_factor(macro_step: int, cfg: ThesisConfig) -> float:
+    """Compute bimodal rush-hour traffic multiplier f_rush(h) (Eq. 3-7)."""
+    hour = (macro_step * cfg.control.macro_step_minutes) / 60.0
+    return float(
+        1.0
+        + 0.35 * math.exp(-0.5 * ((hour - 8.5) / 1.5) ** 2)
+        + 0.45 * math.exp(-0.5 * ((hour - 18.0) / 1.8) ** 2)
+    )
+
+
 def sample_correlated_travel_and_energy(
     dist_km: np.ndarray,
     grade: np.ndarray,
@@ -144,6 +154,7 @@ def sample_correlated_travel_and_energy(
     cfg: ThesisConfig,
     rng: np.random.Generator,
     apply_worst_case_gamma: bool = False,
+    travel_gamma_override: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Correlated rush-hour travel time (minutes) and nonlinear load-dependent energy (SoC fraction)
@@ -152,12 +163,7 @@ def sample_correlated_travel_and_energy(
       - Correlated Cholesky shocks (rho = 0.75) clipped to [0.75, 1.45] and [0.80, 1.40]
       - Optional Bertsimas-Sim U_Gamma worst-case travel-time shock
     """
-    hour = (macro_step * cfg.control.macro_step_minutes) / 60.0
-    rush_factor = (
-        1.0
-        + 0.35 * math.exp(-0.5 * ((hour - 8.5) / 1.5) ** 2)
-        + 0.45 * math.exp(-0.5 * ((hour - 18.0) / 1.8) ** 2)
-    )
+    rush_factor = compute_rush_factor(macro_step, cfg)
     nominal_speed_kmh = cfg.physics.base_speed_kmh / rush_factor
     dist_arr = np.asarray(dist_km, dtype=np.float64)
     nominal_time_min = (dist_arr / max(nominal_speed_kmh, 5.0)) * 60.0
@@ -170,10 +176,14 @@ def sample_correlated_travel_and_energy(
     travel_time_min = nominal_time_min * travel_noise
 
     if apply_worst_case_gamma:
-        delta_t = cfg.uncertainty.travel_dev_ratio * nominal_time_min
-        travel_time_min = apply_budgeted_uncertainty(
-            travel_time_min, delta_t, cfg.uncertainty.gamma_budget_travel
+        gamma_t = (
+            cfg.uncertainty.gamma_budget_travel
+            if travel_gamma_override is None
+            else float(travel_gamma_override)
         )
+        if gamma_t > 0.0:
+            delta_t = cfg.uncertainty.travel_dev_ratio * nominal_time_min
+            travel_time_min = apply_budgeted_uncertainty(travel_time_min, delta_t, gamma_t)
 
     eff_speed_kmh = np.where(
         dist_arr > 1e-6,

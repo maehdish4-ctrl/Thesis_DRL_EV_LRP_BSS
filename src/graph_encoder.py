@@ -87,7 +87,7 @@ def extract_obs_tensors(
 
     k = int(obs["active_van"])
     cur_node = int(obs["van_node"][k])
-    origin_ccs = int(inst["van_origin_ccs"][k])
+    origin_ccs = int(obs.get("van_origin_ccs", inst["van_origin_ccs"])[k])
 
     return {
         "x_ccs": torch.as_tensor(x_ccs_np, dtype=torch.float32, device=device).unsqueeze(0),

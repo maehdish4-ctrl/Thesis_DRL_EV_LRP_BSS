@@ -122,6 +122,10 @@ def test_generate_instance_contracts_all_presets(preset: str) -> None:
     assert np.diag(zmask).all()
     assert np.array_equal(zmask, dist[n_ccs:, n_ccs:] <= 5.0)
     assert np.isin(inst["bss_capacity_tiers"], [0, 1]).all()
+    expected_total_slots = np.array(cfg.scale.bss_slot_tiers, dtype=np.int32)[
+        inst["bss_capacity_tiers"]
+    ]
+    assert np.array_equal(inst["bss_slot_capacity"].sum(axis=-1), expected_total_slots)
     expected_bss_capex = 50.0 * (1.0 + 0.45 * inst["bss_capacity_tiers"])
     assert np.allclose(inst["bss_amortized_capex"], expected_bss_capex, atol=1e-5)
     assert (inst["ccs_amortized_capex"] >= 450.0 * 0.90 - 1e-4).all()
