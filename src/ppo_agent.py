@@ -12,7 +12,9 @@ Features:
     gradient norm clipping (max_norm = 1.0), and environment-agnostic checkpoint save/load.
 """
 
+import copy
 import os
+import re
 from typing import Any
 
 import numpy as np
@@ -346,12 +348,12 @@ class MaskablePPOAgent:
     @classmethod
     def _sanitize_checkpoint_extra(cls, value: Any) -> Any:
         """Ensure checkpoint metadata only contains types loadable under weights_only=True."""
-        if value is None or isinstance(value, (bool, int, float, str, bytes, torch.Tensor)):
-            return value
+        if isinstance(value, np.generic):
+            value = value.item()
         if isinstance(value, os.PathLike):
             return os.fspath(value)
-        if isinstance(value, np.generic):
-            return value.item()
+        if value is None or isinstance(value, (bool, int, float, str, bytes, torch.Tensor)):
+            return value
         if isinstance(value, dict):
             return {
                 str(k): cls._sanitize_checkpoint_extra(v)
@@ -386,12 +388,38 @@ class MaskablePPOAgent:
             raise
         return path
 
+    @staticmethod
+    def _require_patched_torch_for_weights_only() -> None:
+        """Reject PyTorch < 2.6.0 (CVE-2025-32434) before restricted checkpoint loading."""
+        match = re.match(r"^(\d+)\.(\d+)", str(torch.__version__))
+        if match is None:
+            raise RuntimeError(f"Unrecognized PyTorch version: {torch.__version__!r}")
+        major, minor = int(match.group(1)), int(match.group(2))
+        if (major, minor) < (2, 6):
+            raise RuntimeError(
+                f"PyTorch >= 2.6.0 is required for safe weights_only=True loading "
+                f"(CVE-2025-32434); found {torch.__version__}."
+            )
+
     def load_checkpoint(self, filename: str = "ppo_latest.pt") -> dict[str, Any]:
-        """Load policy, optimizer, and scaler states safely using weights_only=True."""
+        """Load policy, optimizer, and scaler states safely with rollback on failure."""
+        self._require_patched_torch_for_weights_only()
         path = os.path.join(self.checkpoint_dir, filename)
         payload = torch.load(path, map_location=self.device, weights_only=True)
-        self.policy.load_state_dict(payload["policy_state_dict"])
-        self.optimizer.load_state_dict(payload["optimizer_state_dict"])
-        if self.scaler is not None and payload.get("scaler_state_dict") is not None:
-            self.scaler.load_state_dict(payload["scaler_state_dict"])
+        prev_policy = copy.deepcopy(self.policy.state_dict())
+        prev_opt = copy.deepcopy(self.optimizer.state_dict())
+        prev_scaler = (
+            copy.deepcopy(self.scaler.state_dict()) if self.scaler is not None else None
+        )
+        try:
+            self.policy.load_state_dict(payload["policy_state_dict"])
+            self.optimizer.load_state_dict(payload["optimizer_state_dict"])
+            if self.scaler is not None and payload.get("scaler_state_dict") is not None:
+                self.scaler.load_state_dict(payload["scaler_state_dict"])
+        except BaseException:
+            self.policy.load_state_dict(prev_policy)
+            self.optimizer.load_state_dict(prev_opt)
+            if self.scaler is not None and prev_scaler is not None:
+                self.scaler.load_state_dict(prev_scaler)
+            raise
         return payload.get("extra", {})
