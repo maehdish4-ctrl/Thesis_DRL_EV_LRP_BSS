@@ -260,8 +260,13 @@ class MaskablePPOAgent:
             adv_t = (adv_t - adv_t.mean()) / (adv_t.std(unbiased=False) + 1e-8)
         return adv_t, ret_t
 
-    def update(self, ppo_epochs: int = 3, mini_batch_size: int = 32) -> dict[str, float]:
-        """Run clipped Maskable PPO updates (Eq. 3-29) on the collected rollout buffer."""
+    def update(
+        self,
+        ppo_epochs: int = 3,
+        mini_batch_size: int = 32,
+        target_kl: float | None = 0.03,
+    ) -> dict[str, float]:
+        """Run clipped Maskable PPO updates (Eq. 3-29) with Huber value loss & KL early stop."""
         T = len(self.buffer)
         if T == 0:
             raise RuntimeError("RolloutBuffer is empty; call collect_rollout() first.")
@@ -284,6 +289,8 @@ class MaskablePPOAgent:
 
         for _ in range(ppo_epochs):
             perm = torch.randperm(T, device=self.device)
+            epoch_kl_sum = 0.0
+            epoch_mb = 0
             for start in range(0, T, mini_batch_size):
                 idx = perm[start : start + mini_batch_size]
                 mb = {k: v[idx] for k, v in full_batch.items()}
@@ -311,7 +318,7 @@ class MaskablePPOAgent:
                 surr1 = ratio * mb_adv
                 surr2 = torch.clamp(ratio, 1.0 - self.clip_eps, 1.0 + self.clip_eps) * mb_adv
                 pi_loss = -torch.min(surr1, surr2).mean()
-                v_loss = F.mse_loss(values_f32, mb_ret)
+                v_loss = F.smooth_l1_loss(values_f32, mb_ret, beta=1.0)
                 ent_loss = entropy.mean()
                 loss = pi_loss + self.vf_coef * v_loss - self.ent_coef * ent_loss
 
@@ -335,7 +342,12 @@ class MaskablePPOAgent:
                 total_v_loss += float(v_loss.item())
                 total_ent += float(ent_loss.item())
                 total_kl += approx_kl
+                epoch_kl_sum += approx_kl
+                epoch_mb += 1
                 n_updates += 1
+
+            if target_kl is not None and epoch_mb > 0 and (epoch_kl_sum / epoch_mb) > target_kl:
+                break
 
         denom = max(n_updates, 1)
         return {
