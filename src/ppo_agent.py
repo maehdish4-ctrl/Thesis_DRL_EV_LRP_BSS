@@ -343,10 +343,31 @@ class MaskablePPOAgent:
             "approx_kl": total_kl / denom,
         }
 
+    @classmethod
+    def _sanitize_checkpoint_extra(cls, value: Any) -> Any:
+        """Ensure checkpoint metadata only contains types loadable under weights_only=True."""
+        if value is None or isinstance(value, (bool, int, float, str, bytes, torch.Tensor)):
+            return value
+        if isinstance(value, os.PathLike):
+            return os.fspath(value)
+        if isinstance(value, np.generic):
+            return value.item()
+        if isinstance(value, dict):
+            return {
+                str(k): cls._sanitize_checkpoint_extra(v)
+                for k, v in value.items()
+            }
+        if isinstance(value, (list, tuple)):
+            return [cls._sanitize_checkpoint_extra(v) for v in value]
+        raise TypeError(
+            f"Unsupported checkpoint metadata type {type(value).__name__!r} for weights_only=True."
+        )
+
     def save_checkpoint(
         self, filename: str = "ppo_latest.pt", extra: dict[str, Any] | None = None
     ) -> str:
-        """Save policy, optimizer, and scaler states to the checkpoint directory."""
+        """Save policy, optimizer, and scaler states atomically with weights_only-safe metadata."""
+        safe_extra = self._sanitize_checkpoint_extra(extra or {})
         os.makedirs(self.checkpoint_dir, exist_ok=True)
         path = os.path.join(self.checkpoint_dir, filename)
         tmp_path = f"{path}.tmp.{os.getpid()}"
@@ -354,7 +375,7 @@ class MaskablePPOAgent:
             "policy_state_dict": self.policy.state_dict(),
             "optimizer_state_dict": self.optimizer.state_dict(),
             "scaler_state_dict": self.scaler.state_dict() if self.scaler is not None else None,
-            "extra": extra or {},
+            "extra": safe_extra,
         }
         try:
             torch.save(payload, tmp_path)

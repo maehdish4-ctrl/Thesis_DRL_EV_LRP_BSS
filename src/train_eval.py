@@ -6,7 +6,9 @@ import argparse
 import csv
 import json
 import math
+import os
 import time
+import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -392,24 +394,36 @@ def save_artifacts(
     episode_rows: list[dict[str, Any]],
     prefix: str = "eval",
 ) -> tuple[Path, Path]:
-    """Serialize summary statistics as JSON and per-episode metrics as CSV."""
+    """Atomically serialize summary statistics as JSON and per-episode metrics as CSV."""
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
     json_path = out_path / f"{prefix}_summary.json"
     csv_path = out_path / f"{prefix}_episodes.csv"
+    pid = os.getpid()
+    json_tmp = out_path / f".{prefix}_summary.json.tmp.{pid}"
+    csv_tmp = out_path / f".{prefix}_episodes.csv.tmp.{pid}"
 
-    with json_path.open("w", encoding="utf-8") as f:
-        json.dump(summary_payload, f, indent=2)
+    try:
+        with json_tmp.open("w", encoding="utf-8") as f:
+            json.dump(summary_payload, f, indent=2)
 
-    if episode_rows:
-        fieldnames = list(episode_rows[0].keys())
-        with csv_path.open("w", encoding="utf-8", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=fieldnames)
-            writer.writeheader()
-            writer.writerows(episode_rows)
-    else:
-        csv_path.write_text("", encoding="utf-8")
+        if episode_rows:
+            fieldnames = list(episode_rows[0].keys())
+            with csv_tmp.open("w", encoding="utf-8", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerows(episode_rows)
+        else:
+            csv_tmp.write_text("", encoding="utf-8")
+
+        os.replace(csv_tmp, csv_path)
+        os.replace(json_tmp, json_path)
+    except BaseException:
+        for tmp in (json_tmp, csv_tmp):
+            if tmp.exists():
+                tmp.unlink()
+        raise
 
     return json_path, csv_path
 
@@ -450,6 +464,9 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             "Pass a disjoint --seed-start (e.g., >= 1000)."
         )
 
+    run_id = uuid.uuid4().hex[:10]
+    run_dir = Path(args.output_dir) / f"run_{run_id}"
+    ckpt_dir = run_dir / "checkpoints"
     all_summaries: dict[str, Any] = {}
     all_episodes: list[dict[str, Any]] = []
     model_costs: dict[str, list[float]] = {}
@@ -464,7 +481,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             ppo_epochs=args.ppo_epochs,
             mini_batch_size=args.mini_batch_size,
             device=args.device,
-            checkpoint_dir=str(Path(args.output_dir) / "checkpoints"),
+            checkpoint_dir=str(ckpt_dir),
         )
         eval_res = evaluate_policy(
             policy=policy,
@@ -496,13 +513,15 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             )
 
     payload = {
+        "run_id": run_id,
         "preset": args.preset,
         "seed": args.seed,
         "use_worst_case_gamma": bool(args.worst_case_gamma),
+        "checkpoint_dir": str(ckpt_dir),
         "variants": all_summaries,
         "statistics": stats_summary,
     }
-    json_path, csv_path = save_artifacts(args.output_dir, payload, all_episodes, prefix="eval")
+    json_path, csv_path = save_artifacts(run_dir, payload, all_episodes, prefix=f"eval_{run_id}")
     payload["json_path"] = str(json_path)
     payload["csv_path"] = str(csv_path)
     return payload
