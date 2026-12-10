@@ -205,7 +205,11 @@ class MaskablePPOAgent:
                     if "Energy survival violated" not in str(exc):
                         raise
                     soc_violations += 1
-                    penalty = 500.0
+                    rem_cost = 0.0
+                    if hasattr(env, "advance_remaining_horizon"):
+                        horizon_min = self.cfg.control.horizon_hours * 60.0
+                        rem_cost, _ = env.advance_remaining_horizon(horizon_min)
+                    penalty = float(rem_cost) + 500.0
                     reward = -penalty
                     done = True
                     info = {

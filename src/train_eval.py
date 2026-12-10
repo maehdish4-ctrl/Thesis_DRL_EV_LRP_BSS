@@ -435,13 +435,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> dict[str, Any]:
     """Execute end-to-end training, OOD evaluation, statistical tests, and artifact saving."""
     args = build_arg_parser().parse_args(argv)
+    non_trainable = {"greedy", "decoupled"}
     train_seeds_used = {
         args.seed + it * args.episodes_per_iter + ep
         for it in range(args.n_iterations)
         for ep in range(args.episodes_per_iter)
     }
     eval_seeds = {args.seed_start + idx for idx in range(args.n_test)}
-    overlap = sorted(train_seeds_used & eval_seeds)
+    has_trainable = any(v not in non_trainable for v in args.variants)
+    overlap = sorted(train_seeds_used & eval_seeds) if has_trainable else []
     if overlap:
         raise ValueError(
             f"Evaluation seeds overlap training seeds: {overlap}. "
@@ -471,7 +473,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             n_test=args.n_test,
             seed_start=args.seed_start,
             use_worst_case_gamma=args.worst_case_gamma,
-            disallowed_seeds=train_seeds_used,
+            disallowed_seeds=train_seeds_used if variant not in non_trainable else None,
             device=args.device,
         )
         all_summaries[variant] = {
